@@ -5,6 +5,13 @@
   python benchmark.py --demo 7           map + timeline figures for scenario seed 7
   python benchmark.py --sweep-ms --n 20  solver time limit vs plan quality (full re-solve policy)
   python benchmark.py --replot           redraw the summary figure from results/benchmark_rows.csv
+  python benchmark.py --scale --n 10     compute time and plan quality for 10, 20, 40 and 80 tasks
+
+Scenario options for every mode (new in v0.2):
+  --auv-endurance 1200   the underwater vehicle can only work this many seconds (it must also get home)
+  --comm-period 600      the underwater vehicle only receives new orders every 600 s (when it surfaces)
+  --blocked 2            two zones of the map become impassable during the mission
+  --tag energy           add a tag to the output file names so runs do not overwrite each other
 """
 import argparse
 import csv
@@ -41,18 +48,20 @@ METRICS = [('completed_pct', 'tasks completed (%)'),
            ('makespan_min', 'last completion (min)'),
            ('response_s', 'urgent response (s)'),
            ('replan_ms', 'replanning compute (ms)'),
-           ('reassigned', 'task hand-overs')]
+           ('reassigned', 'task hand-overs'),
+           ('wasted', 'cancelled tasks done anyway')]
 
 
 # ------------------------------------------------------------------ benchmark
-def run_benchmark(n, failures, policies, ms):
+def run_benchmark(n, failures, policies, ms, scn_kw=None):
+    scn_kw = scn_kw or {}
     rows = []
     total = n * len(failures)
     done = 0
     t0 = time.perf_counter()
     for nf in failures:
         for seed in range(n):
-            scn = make_scenario(seed, n_failures=nf)
+            scn = make_scenario(seed, n_failures=nf, **scn_kw)
             for p in policies:
                 _, m = run_scenario(scn, p, ms)
                 m['failures'] = nf
@@ -174,8 +183,8 @@ def plot_demo(scn, sim, path):
     plt.close(fig)
 
 
-def demo(seed, failures, policies, ms):
-    scn = make_scenario(seed, n_failures=failures)
+def demo(seed, failures, policies, ms, scn_kw=None):
+    scn = make_scenario(seed, n_failures=failures, **(scn_kw or {}))
     for p in policies:
         sim, m = run_scenario(scn, p, ms)
         path = os.path.join(OUT, f'demo_seed{seed}_{p}.png')
@@ -189,19 +198,44 @@ def demo(seed, failures, policies, ms):
 
 
 # ------------------------------------------------------------------ solver time vs quality
-def sweep_ms(n, limits):
+def sweep_ms(n, limits, scn_kw=None):
     print('full re-solve, 1 failure: solver time limit vs plan quality')
     print('| time limit (ms) | tasks completed (%) | urgent on time (%) | last completion (min) | compute per mission (ms) |')
     print('|---|---|---|---|---|')
     for ms in limits:
         rows = []
         for seed in range(n):
-            scn = make_scenario(seed, n_failures=1)
+            scn = make_scenario(seed, n_failures=1, **(scn_kw or {}))
             _, m = run_scenario(scn, 'resolve', ms)
             rows.append(m)
         cells = [f'{mean_se([r[k] for r in rows])[0]:.1f}' for k in
                  ('completed_pct', 'urgent_ontime_pct', 'makespan_min', 'replan_ms')]
         print(f'| {ms} | ' + ' | '.join(cells) + ' |', flush=True)
+
+
+# ------------------------------------------------------------------ scale experiment
+def scale_experiment(n, sizes, policies, ms, scn_kw=None, tag=''):
+    """How do compute time and plan quality change with the number of tasks? (1 vehicle failure)"""
+    lines = ['| tasks | policy | tasks completed (%) | last completion (min) | replanning compute (ms) | task hand-overs |',
+             '|---|---|---|---|---|---|']
+    print(lines[0])
+    print(lines[1])
+    for size in sizes:
+        for p in policies:
+            rows = []
+            for seed in range(n):
+                scn = make_scenario(seed, n_tasks=size, n_failures=1, **(scn_kw or {}))
+                _, m = run_scenario(scn, p, ms)
+                rows.append(m)
+            cells = []
+            for key in ('completed_pct', 'makespan_min', 'replan_ms', 'reassigned'):
+                mu, se = mean_se([r[key] for r in rows])
+                cells.append(f'{mu:.1f} ± {se:.1f}')
+            line = f'| {size} | {p} | ' + ' | '.join(cells) + ' |'
+            lines.append(line)
+            print(line, flush=True)
+    with open(os.path.join(OUT, f'scale_summary{tag}.md'), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
 
 
 # ------------------------------------------------------------------ main
@@ -214,14 +248,27 @@ if __name__ == '__main__':
     ap.add_argument('--demo', type=int, default=None, help='make map and timeline figures for this seed')
     ap.add_argument('--sweep-ms', action='store_true')
     ap.add_argument('--replot', action='store_true')
+    ap.add_argument('--scale', action='store_true', help='compute time and quality versus number of tasks')
+    ap.add_argument('--sizes', type=int, nargs='+', default=[10, 20, 40, 80])
+    ap.add_argument('--tasks', type=int, default=20, help='number of initial tasks')
+    ap.add_argument('--auv-endurance', type=float, default=None)
+    ap.add_argument('--comm-period', type=float, default=None)
+    ap.add_argument('--blocked', type=int, default=0)
+    ap.add_argument('--tag', default='', help='added to the output file names, for example energy')
     a = ap.parse_args()
 
     os.makedirs(OUT, exist_ok=True)
     get_world()
+    scn_kw = dict(n_tasks=a.tasks, auv_endurance=a.auv_endurance, comm_period=a.comm_period,
+                  n_blocked=a.blocked)
+    tag = f'_{a.tag}' if a.tag else ''
+    rows_csv = os.path.join(OUT, f'benchmark_rows{tag}.csv')
+    summary_md = os.path.join(OUT, f'benchmark_summary{tag}.md')
+    summary_png = os.path.join(OUT, f'benchmark_summary{tag}.png')
     if a.demo is not None:
-        demo(a.demo, a.failures[0] if len(a.failures) == 1 else 1, a.policies, a.ms)
+        demo(a.demo, a.failures[0] if len(a.failures) == 1 else 1, a.policies, a.ms, scn_kw)
     elif a.replot:
-        rows = list(csv.DictReader(open(os.path.join(OUT, 'benchmark_rows.csv'))))
+        rows = list(csv.DictReader(open(rows_csv)))
         for r in rows:
             for key, val in r.items():
                 if key != 'policy':
@@ -229,22 +276,26 @@ if __name__ == '__main__':
             r['failures'] = int(r['failures'])
         fl = sorted({r['failures'] for r in rows})
         pol = [p for p in POLICIES if any(r['policy'] == p for r in rows)]
-        plot_summary(rows, fl, pol, os.path.join(OUT, 'benchmark_summary.png'))
-        print('redrawn', os.path.join(OUT, 'benchmark_summary.png'))
+        plot_summary(rows, fl, pol, summary_png)
+        print('redrawn', summary_png)
+    elif a.scale:
+        kw = {k: v for k, v in scn_kw.items() if k != 'n_tasks'}
+        scale_experiment(a.n, a.sizes, a.policies, a.ms, kw, tag)
     elif a.sweep_ms:
-        sweep_ms(a.n, [50, 150, 400, 1000])
+        sweep_ms(a.n, [50, 150, 400, 1000], scn_kw)
     else:
         print('policies:')
         for p in a.policies:
             print(f'  {p:8s} {POLICY_INFO[p]}')
-        rows = run_benchmark(a.n, a.failures, a.policies, a.ms)
-        with open(os.path.join(OUT, 'benchmark_rows.csv'), 'w', newline='') as f:
+        print('scenario options:', {k: v for k, v in scn_kw.items() if v not in (None, 0)} or 'defaults')
+        rows = run_benchmark(a.n, a.failures, a.policies, a.ms, scn_kw)
+        with open(rows_csv, 'w', newline='') as f:
             wr = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             wr.writeheader()
             wr.writerows(rows)
         table = summarize(rows, a.failures, a.policies)
-        with open(os.path.join(OUT, 'benchmark_summary.md'), 'w') as f:
+        with open(summary_md, 'w') as f:
             f.write(table + '\n')
         print(table)
-        plot_summary(rows, a.failures, a.policies, os.path.join(OUT, 'benchmark_summary.png'))
-        print(f'\nsaved {OUT}/benchmark_rows.csv, {OUT}/benchmark_summary.md, {OUT}/benchmark_summary.png')
+        plot_summary(rows, a.failures, a.policies, summary_png)
+        print(f'\nsaved {rows_csv}, {summary_md}, {summary_png}')
