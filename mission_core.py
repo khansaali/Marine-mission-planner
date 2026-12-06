@@ -1,4 +1,7 @@
-"""Step 1 - world, travel costs, scenarios and allocators for the marine mission planner.
+"""Step 1 - world, travel costs, scenarios and allocators for the marine mission planner (v0.2).
+
+New in v0.2: vehicle energy limits, intermittent communication for the underwater vehicle,
+blocked zones that appear during the mission.
 
 Run it on its own for a quick check:   python mission_core.py
 """
@@ -32,6 +35,7 @@ FLEET = [
     {'id': 'AUV-1', 'speed': 1.5},   # slower underwater vehicle
 ]
 
+INF = float('inf')
 LATE_W = 5.0   # one second of lateness is as bad as five seconds of extra finishing time
 
 _S2 = math.sqrt(2)
@@ -42,7 +46,8 @@ _MOVES = [(-1, 0, 1), (1, 0, 1), (0, -1, 1), (0, 1, 1),
 class World:
     """Grid map of the operating area with obstacle-avoiding shortest paths."""
 
-    def __init__(self):
+    def __init__(self, extra=()):
+        self.extra = list(extra)                 # extra ('rect', x0, y0, x1, y1) obstacles, e.g. blocked zones
         self.occ = self._grid()
         self.graph = self._graph()
         d0 = dijkstra(self.graph, directed=True, indices=[self._index(*self.cell(*DEPOT))])
@@ -52,7 +57,7 @@ class World:
         occ = np.zeros((N, N), bool)             # occ[row, col], row = y index
         ys, xs = np.mgrid[0:N, 0:N]
         cx, cy = (xs + 0.5) * CELL, (ys + 0.5) * CELL
-        for o in OBSTACLES:
+        for o in OBSTACLES + self.extra:
             if o[0] == 'circle':
                 _, ox, oy, r = o
                 occ |= np.hypot(cx - ox, cy - oy) <= r + MARGIN
@@ -116,8 +121,16 @@ def get_world():
 
 
 # ---------------------------------------------------------------- scenarios
-def make_scenario(seed, n_tasks=20, n_failures=1, n_urgent=3, n_cancel=2):
-    """A reproducible mission: initial tasks, urgent tasks that appear later, and events."""
+def make_scenario(seed, n_tasks=20, n_failures=1, n_urgent=3, n_cancel=2,
+                  auv_endurance=None, comm_period=None, n_blocked=0):
+    """A reproducible mission: initial tasks, urgent tasks that appear later, and events.
+
+    auv_endurance : seconds of operation (driving + working) the underwater vehicle has; it must also
+                    keep enough to drive back to the harbor. None = unlimited.
+    comm_period   : the underwater vehicle can only receive new orders every comm_period seconds
+                    (when it surfaces). None = always connected.
+    n_blocked     : number of zones that become impassable during the mission.
+    """
     rng = random.Random(seed)
     w = get_world()
     total = n_tasks + n_urgent
@@ -142,9 +155,36 @@ def make_scenario(seed, n_tasks=20, n_failures=1, n_urgent=3, n_cancel=2):
         events.append(dict(t=rng.uniform(100, 800), kind='task_cancelled', task=k))
     for vid in rng.sample([v['id'] for v in FLEET], n_failures):   # vehicles that fail
         events.append(dict(t=rng.uniform(300, 900), kind='vehicle_failed', vehicle=vid))
+
+    fleet = [dict(v) for v in FLEET]
+    for v in fleet:
+        if v['id'].startswith('AUV'):
+            if auv_endurance:
+                v['endurance'] = float(auv_endurance)
+            if comm_period:
+                v['comm_limited'] = True
+    rng2 = random.Random(seed + 10_000)         # separate stream: the base scenario never changes
+    if comm_period:
+        t = float(comm_period)
+        while t <= 7200:
+            events.append(dict(t=t, kind='comm_window'))
+            t += comm_period
+    zones, extra = [], []
+    for t_ev in sorted(rng2.uniform(300, 1200) for _ in range(n_blocked)):
+        for _ in range(60):                      # find a zone that keeps every task reachable
+            wz, hz = rng2.uniform(100, 200), rng2.uniform(100, 200)
+            x0 = rng2.uniform(100, SIZE - wz - 100)
+            y0 = rng2.uniform(100, SIZE - hz - 100)
+            rect = ('rect', x0, y0, x0 + wz, y0 + hz)
+            D2, pred2, _ = World(extra + [rect]).shortest(nodes)
+            if np.isfinite(D2).all():
+                extra.append(rect)
+                zones.append(dict(t=t_ev, rect=rect, D=D2, pred=pred2))
+                events.append(dict(t=t_ev, kind='zone_blocked', zone=len(zones) - 1))
+                break
     events.sort(key=lambda e: e['t'])
     return dict(seed=seed, n_tasks=n_tasks, tasks=tasks, nodes=nodes, D=D, pred=pred, idx=idx,
-                service=service, events=events, fleet=[dict(v) for v in FLEET])
+                service=service, events=events, fleet=fleet, zones=zones)
 
 
 # ---------------------------------------------------------------- route evaluation
@@ -160,6 +200,16 @@ def route_stats(v, route, scn):
         t += svc[k]
         pos = k
     return t, late
+
+
+def route_energy(v, route, scn):
+    """Energy (seconds of operation) to drive `route` and then return to the harbor."""
+    D, svc = scn['D'], scn['service']
+    pos, e = v['node'], 0.0
+    for k in route:
+        e += D[pos, k] / v['speed'] + svc[k]
+        pos = k
+    return e + D[pos, 0] / v['speed']
 
 
 # ---------------------------------------------------------------- allocator 1: insertion
@@ -191,8 +241,12 @@ def insert_tasks(vehicles, pool, scn, mode):
                 others = [stats[o['id']] for o in vehicles if o['id'] != vid]
                 others_f = max([s[0] for s in others], default=0.0)
                 others_l = sum(s[1] for s in others)
+                energy = v.get('energy', INF)
                 for pos in range(len(q) + 1):
-                    f, l = route_stats(v, q[:pos] + [k] + q[pos:], scn)
+                    route = q[:pos] + [k] + q[pos:]
+                    if energy < INF and route_energy(v, route, scn) > energy:
+                        continue                                  # not enough energy to do this and get home
+                    f, l = route_stats(v, route, scn)
                     if mode == 'auction':
                         cost = f + LATE_W * l            # bid: "I would finish at this time"
                     else:
@@ -200,6 +254,11 @@ def insert_tasks(vehicles, pool, scn, mode):
                     key = (cost, f, k, vid, pos)
                     if best is None or key < best:
                         best = key
+        if best is None:                                      # nobody has the energy for these tasks
+            if mode == 'auction':
+                break
+            pool.pop(0)                                           # repair: skip this task, try the next
+            continue
         _, _, k, vid, pos = best
         queues[vid].insert(pos, k)
         v = next(x for x in vehicles if x['id'] == vid)
@@ -251,6 +310,20 @@ def solve_vrp(vehicles, pending, scn, ms=250):
             time_dim.SetCumulVarSoftUpperBound(manager.NodeToIndex(nv + j), int(dl),
                                                int(100 * LATE_W))
 
+    if any(v.get('energy', INF) < INF for v in vehicles):
+        def make_ecb(speed):
+            def cb(i, j):
+                a, b = manager.IndexToNode(i), manager.IndexToNode(j)
+                if b == dummy:                                # last task, then back to the harbor
+                    return int(round(svc[a] + D[real[a], 0] / speed))
+                return int(round(D[real[a], real[b]] / speed + svc[a]))
+            return cb
+        ecbs = [routing.RegisterTransitCallback(make_ecb(v['speed'])) for v in vehicles]
+        caps = [int(min(max(v.get('energy', INF), 0.0), 10 ** 7)) for v in vehicles]
+        routing.AddDimensionWithVehicleTransitAndCapacity(ecbs, 0, caps, True, 'energy')
+        for j in range(m):                                    # a task may stay undone if nobody can afford it
+            routing.AddDisjunction([manager.NodeToIndex(nv + j)], 1_000_000)
+
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
     params.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
@@ -274,8 +347,8 @@ def solve_vrp(vehicles, pending, scn, ms=250):
 def initial_plan(scn, ms=250):
     """OR-Tools plan for the tasks known at time 0 (cached, so every policy starts identically)."""
     if '_initial' not in scn:
-        vehicles = [dict(id=v['id'], speed=v['speed'], node=0, avail_t=0.0, queue=[])
-                    for v in scn['fleet']]
+        vehicles = [dict(id=v['id'], speed=v['speed'], node=0, avail_t=0.0, queue=[],
+                         energy=v.get('endurance', INF)) for v in scn['fleet']]
         pending = [k for k, t in scn['tasks'].items() if t['release'] == 0.0]
         scn['_initial'] = solve_vrp(vehicles, pending, scn, ms)
     return scn['_initial']
